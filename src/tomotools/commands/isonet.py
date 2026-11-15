@@ -124,6 +124,13 @@ def _init_worker(
     show_default=True,
     help="Number of concurrent MRC-writing (mrcfile.write) operations.",
 )
+@click.option(
+    "--reconstruct/--no-reconstruct",
+    "reconstruct",
+    default=True,
+    show_default=True,
+    help="Reconstruct even/odd tomograms. The star file is always written.",
+)
 @click.argument(
     "tomo_xmls",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
@@ -136,12 +143,12 @@ def warp2isonet(
     read_jobs: int,
     reconstruct_jobs: int,
     write_jobs: int,
+    reconstruct: bool,
     tomo_xmls: tuple[Path, ...] | list[Path],
 ):
-    """Export even/odd tomograms for IsoNet2."""
+    """Create tomograms.star file and reconstructions for IsoNet2."""
     settings = WarpSettings.read(settings_path)
     tomo_dir = isonet_dir / "tomo"
-    tomo_dir.mkdir(parents=True, exist_ok=True)
 
     if not tomo_xmls:
         tomo_xmls = sorted(settings.processing_path.glob("*.xml"))
@@ -150,32 +157,39 @@ def warp2isonet(
         click.echo("No tomograms found in processing folder.", err=True)
         return
 
-    worker = partial(
-        make_noCTF_EVNODD,
-        binning=binning,
-        tomo_dir=tomo_dir,
-        warp_settings=settings,
-    )
+    if reconstruct:
+        (tomo_dir / "even").mkdir(parents=True, exist_ok=True)
+        (tomo_dir / "odd").mkdir(parents=True, exist_ok=True)
+        worker = partial(
+            make_noCTF_EVNODD,
+            binning=binning,
+            tomo_dir=tomo_dir,
+            warp_settings=settings,
+        )
 
-    mp_context = multiprocessing.get_context("spawn")
-    read_semaphore = mp_context.Semaphore(read_jobs)
-    reconstruct_semaphore = mp_context.Semaphore(reconstruct_jobs)
-    write_semaphore = mp_context.Semaphore(write_jobs)
+        mp_context = multiprocessing.get_context("spawn")
+        read_semaphore = mp_context.Semaphore(read_jobs)
+        reconstruct_semaphore = mp_context.Semaphore(reconstruct_jobs)
+        write_semaphore = mp_context.Semaphore(write_jobs)
 
-    with (
-        mp_context.Pool(
-            processes=read_jobs + reconstruct_jobs + write_jobs,
-            initializer=_init_worker,
-            initargs=(read_semaphore, reconstruct_semaphore, write_semaphore),
-        ) as pool,
-        click.progressbar(
-            pool.imap_unordered(worker, tomo_xmls),
-            length=len(tomo_xmls),
-            label="Reconstructing...",
-            show_pos=True,
-        ) as bar,
-    ):
-        output_star_list = list(bar)
+        with (
+            mp_context.Pool(
+                processes=read_jobs + reconstruct_jobs + write_jobs,
+                initializer=_init_worker,
+                initargs=(read_semaphore, reconstruct_semaphore, write_semaphore),
+            ) as pool,
+            click.progressbar(
+                pool.imap_unordered(worker, tomo_xmls),
+                length=len(tomo_xmls),
+                label="Reconstructing...",
+                show_pos=True,
+            ) as bar,
+        ):
+            list(bar)
+
+    output_star_list = [
+        make_star_row(xml, binning, tomo_dir, settings) for xml in tomo_xmls
+    ]
 
     output_star = pd.DataFrame().from_records(output_star_list)
 
@@ -203,34 +217,73 @@ def filter_tomo_xmls(xmls: Iterable[Path]):
     return tomo_list
 
 
+def half_map_paths(ts_path: Path, tomo_dir: Path) -> tuple[Path, Path]:
+    """Return the (even, odd) output tomogram paths for a tilt series."""
+    name = ts_path.with_suffix(".mrc").name
+    return tomo_dir / "even" / name, tomo_dir / "odd" / name
+
+
+def make_star_row(
+    ts_path: Path,
+    binning: int,
+    tomo_dir: Path,
+    warp_settings: WarpSettings,
+) -> dict:
+    """Collect the IsoNet2 star-file values for one tilt series.
+
+    Only reads metadata; does not reconstruct anything.
+
+    Inputs:
+        ts_path (Path): path to the TiltSeries xml file.
+        binning (int): binning level of the reconstructions.
+        tomo_dir (Path): folder containing the (expected) even/odd tomograms.
+        warp_settings (WarpSettings): warp settings object.
+
+    Returns:
+        dict with all relevant values for one row of the IsoNet2 star file.
+    """
+    from warpylib import TiltSeries
+
+    ts = TiltSeries(str(ts_path))
+    y_offset = ts.level_angle_y
+    evn_path, odd_path = half_map_paths(ts_path, tomo_dir)
+
+    return {
+        "rlnTomoName": ts_path.stem,
+        "rlnTomoReconstructedTomogramHalf1": (
+            tomo_dir.name / evn_path.relative_to(tomo_dir)
+        ).as_posix(),
+        "rlnTomoReconstructedTomogramHalf2": (
+            tomo_dir.name / odd_path.relative_to(tomo_dir)
+        ).as_posix(),
+        "rlnPixelSize": binning * warp_settings.bin_angpix(),
+        "rlnDefocus": int(ts.ctf.get_copy().defocus * 10000),
+        "rlnTiltMin": round(ts.min_tilt + y_offset),
+        "rlnTiltMax": round(ts.max_tilt + y_offset),
+    }
+
+
 def make_noCTF_EVNODD(
     ts_path: Path,
     binning: int,
     tomo_dir: Path,
     warp_settings: WarpSettings,
-):
-    """Make EVN/ODD tomogram without any CTF modulation.
+) -> tuple[Path, Path]:
+    """Reconstruct EVN/ODD tomograms without any CTF modulation.
 
     Inputs:
         ts_path (Path): path to the TiltSeries file.
         binning (int): binning level to reconstruct at.
-        isonet_root_dir (Path): output path for all IsoNet2 processing.
-        dim_px (Tuple[int,int,int]): xyz extent of tomogram in unbinned pixels.
+        tomo_dir (Path): output folder for tomograms.
         warp_settings (WarpSettings): warp settings object with processing folder and tomogram dimensions.
 
     Returns:
-        tomo_values ({}): dict with all relevant values for IsoNet2 star file.
+        (even_path, odd_path): paths of the written tomograms.
     """
     import torch
     from warpylib import TiltSeries
 
-    # reset CTF information in the memory to get tomogram without any correction
     ts = TiltSeries(str(ts_path))
-    y_offset = ts.level_angle_y
-
-    defocus_um = ts.ctf.get_copy().defocus
-    t_max = ts.max_tilt + y_offset
-    t_min = ts.min_tilt + y_offset
 
     # set global CTF variables to disable CTF
     ts.ctf.amplitude = 1
@@ -250,9 +303,7 @@ def make_noCTF_EVNODD(
     # Tomogram dimensions in the xml file are missing the Z dimension
     # so it's calculated from the warp settings
     ts.volume_dimensions_physical = torch.tensor(warp_settings.dimension_angstrom())
-    # reconstruct with EVN/ODD
-    evn_path = tomo_dir / f"{ts_path.name[:-4]}_even.mrc"
-    odd_path = tomo_dir / f"{ts_path.name[:-4]}_odd.mrc"
+    evn_path, odd_path = half_map_paths(ts_path, tomo_dir)
 
     with _read_semaphore:
         _, ts_evn, ts_odd = ts.load_images(
@@ -281,16 +332,5 @@ def make_noCTF_EVNODD(
             odd_path, data=tomo_odd.numpy(), overwrite=True, voxel_size=out_angpix
         )
 
-    # save values to starfile
-    tomo_values = {
-        "rlnTomoName": f"{ts_path.name[:-4]}",
-        "rlnTomoReconstructedTomogramHalf1": tomo_dir.stem + "/" + evn_path.name,
-        "rlnTomoReconstructedTomogramHalf2": tomo_dir.stem + "/" + odd_path.name,
-        "rlnPixelSize": out_angpix,
-        "rlnDefocus": int(defocus_um * 10000),
-        "rlnTiltMin": round(t_min),
-        "rlnTiltMax": round(t_max),
-    }
-
-    ts.save_meta(tomo_dir / f"{ts_path.name[:-4]}.xml")
-    return tomo_values
+    ts.save_meta(tomo_dir / ts_path.name)
+    return evn_path, odd_path
