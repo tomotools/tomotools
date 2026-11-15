@@ -100,8 +100,14 @@ def _init_worker(
     "--bin",
     "binning",
     type=int,
-    required=True,
-    help="Binning level for reconstructions.",
+    default=None,
+    help="Binning level for reconstructions (relative to the Warp processing pixel size). Mutually exclusive with --angpix.",
+)
+@click.option(
+    "--angpix",
+    type=click.FloatRange(min=0, min_open=True),
+    default=None,
+    help="Explicit pixel size (A/px) for reconstructions. Mutually exclusive with --bin.",
 )
 @click.option(
     "--read-jobs",
@@ -139,7 +145,8 @@ def _init_worker(
 def warp2isonet(
     settings_path: Path,
     isonet_dir: Path,
-    binning: int,
+    binning: int | None,
+    angpix: float | None,
     read_jobs: int,
     reconstruct_jobs: int,
     write_jobs: int,
@@ -147,7 +154,16 @@ def warp2isonet(
     tomo_xmls: tuple[Path, ...] | list[Path],
 ):
     """Create tomograms.star file and reconstructions for IsoNet2."""
+    if (binning is None) == (angpix is None):
+        raise click.UsageError("Specify exactly one of --bin or --angpix.")
+
     settings = WarpSettings.read(settings_path)
+    if angpix is not None:
+        out_angpix = angpix
+        star_suffix = f"{angpix:g}Apx"
+    else:
+        out_angpix = binning * settings.bin_angpix()
+        star_suffix = f"bin_{binning}"
     tomo_dir = isonet_dir / "tomo"
 
     if not tomo_xmls:
@@ -162,7 +178,7 @@ def warp2isonet(
         (tomo_dir / "odd").mkdir(parents=True, exist_ok=True)
         worker = partial(
             make_noCTF_EVNODD,
-            binning=binning,
+            out_angpix=out_angpix,
             tomo_dir=tomo_dir,
             warp_settings=settings,
         )
@@ -188,7 +204,7 @@ def warp2isonet(
             list(bar)
 
     output_star_list = [
-        make_star_row(xml, binning, tomo_dir, settings) for xml in tomo_xmls
+        make_star_row(xml, out_angpix, tomo_dir, settings) for xml in tomo_xmls
     ]
 
     output_star = pd.DataFrame().from_records(output_star_list)
@@ -205,7 +221,7 @@ def warp2isonet(
     output_star["rlnDenoisedTomoName"] = "None"
     output_star["rlnNumberSubtomo"] = round(6000 / len(output_star.index))
 
-    starfile.write(output_star, isonet_dir / f"isonet2_tomos_bin_{binning}.star")
+    starfile.write(output_star, isonet_dir / f"isonet2_tomos_{star_suffix}.star")
 
 
 def filter_tomo_xmls(xmls: Iterable[Path]):
@@ -225,7 +241,7 @@ def half_map_paths(ts_path: Path, tomo_dir: Path) -> tuple[Path, Path]:
 
 def make_star_row(
     ts_path: Path,
-    binning: int,
+    out_angpix: float,
     tomo_dir: Path,
     warp_settings: WarpSettings,
 ) -> dict:
@@ -235,7 +251,7 @@ def make_star_row(
 
     Inputs:
         ts_path (Path): path to the TiltSeries xml file.
-        binning (int): binning level of the reconstructions.
+        out_angpix (float): pixel size of the reconstructions in Angstrom.
         tomo_dir (Path): folder containing the (expected) even/odd tomograms.
         warp_settings (WarpSettings): warp settings object.
 
@@ -256,7 +272,7 @@ def make_star_row(
         "rlnTomoReconstructedTomogramHalf2": (
             tomo_dir.name / odd_path.relative_to(tomo_dir)
         ).as_posix(),
-        "rlnPixelSize": binning * warp_settings.bin_angpix(),
+        "rlnPixelSize": out_angpix,
         "rlnDefocus": int(ts.ctf.get_copy().defocus * 10000),
         "rlnTiltMin": round(ts.min_tilt + y_offset),
         "rlnTiltMax": round(ts.max_tilt + y_offset),
@@ -265,7 +281,7 @@ def make_star_row(
 
 def make_noCTF_EVNODD(
     ts_path: Path,
-    binning: int,
+    out_angpix: float,
     tomo_dir: Path,
     warp_settings: WarpSettings,
 ) -> tuple[Path, Path]:
@@ -273,7 +289,7 @@ def make_noCTF_EVNODD(
 
     Inputs:
         ts_path (Path): path to the TiltSeries file.
-        binning (int): binning level to reconstruct at.
+        out_angpix (float): pixel size to reconstruct at in Angstrom.
         tomo_dir (Path): output folder for tomograms.
         warp_settings (WarpSettings): warp settings object with processing folder and tomogram dimensions.
 
@@ -299,7 +315,6 @@ def make_noCTF_EVNODD(
         ts.grid_ctf_defocus_delta.flat_values.shape
     )
 
-    out_angpix = binning * warp_settings.bin_angpix()
     # Tomogram dimensions in the xml file are missing the Z dimension
     # so it's calculated from the warp settings
     ts.volume_dimensions_physical = torch.tensor(warp_settings.dimension_angstrom())
