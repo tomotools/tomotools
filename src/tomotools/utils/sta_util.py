@@ -181,13 +181,13 @@ def make_warp_dir(
             assert frames_dir is not None
             try:
                 written_files = _link_or_copy_frames(
-                    mdoc, frames_dir, frame_target_dir, frames_mode
+                    mdoc, frames_dir, frame_target_dir, frames_mode, prefix,
                 )
             except ValueError as e:
                 click.echo(f"Error processing frames for {ts.path.name}: {e}", err=True)
                 return
         case "extract":
-            written_files = _extract_frames(ts, mdoc, frame_target_dir)
+            written_files = _extract_frames(ts, mdoc, frame_target_dir, prefix)
         case "skip":
             written_files = []
     if len(written_files) > 0 and len(mdoc["sections"]) != len(written_files):
@@ -220,13 +220,13 @@ def _get_subframes(mdoc: dict, src_dir: Path) -> list[Path]:
 
 
 def _link_or_copy_frames(
-    mdoc: dict, src_dir: Path, target_dir: Path, mode: Literal["link", "copy"]
+    mdoc: dict, src_dir: Path, target_dir: Path, mode: Literal["link", "copy"], prefix: str="",
 ) -> list[Path]:
     # Check, whether all tlts have SubFrameImages
     subframes = _get_subframes(mdoc, src_dir)
     written_files: list[Path] = []
     for file in subframes:
-        target = target_dir / file.name
+        target = target_dir / (prefix + file.name)
         source = file if file.is_absolute() else Path.cwd() / file
         if mode == "link":
             os.symlink(os.path.relpath(source, start=target.parent), target)
@@ -236,7 +236,7 @@ def _link_or_copy_frames(
     return written_files
 
 
-def _extract_frames(ts: TiltSeries, mdoc: dict, target_dir: Path) -> list[Path]:
+def _extract_frames(ts: TiltSeries, mdoc: dict, target_dir: Path, prefix: str="") -> list[Path]:
     subprocess.run(
         [
             "newstack",
@@ -246,7 +246,7 @@ def _extract_frames(ts: TiltSeries, mdoc: dict, target_dir: Path) -> list[Path]:
             "mrc",
             "-in",
             ts.path,
-            target_dir / (ts.path.stem + "_sec_"),
+            target_dir / (prefix + ts.path.stem + "_sec_"),
         ],
         capture_output=True,
         text=True,
